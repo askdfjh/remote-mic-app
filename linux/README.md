@@ -1,0 +1,71 @@
+# 小米蓝牙遥控器 Linux 无线麦（xiaomi-remote-mic）
+
+把小米蓝牙遥控器 2（RC001）/ 2 Pro（RC003）变成 Linux 上的无线语音麦克风。
+按住语音键说话，系统里出现一个可选的虚拟麦克风设备，任何输入法/AI 客户端都能直接用它收音。
+
+本目录是 [HD838A/remote-mic-app](https://github.com/HD838A/remote-mic-app)（无线麦 SayAll）的
+Linux 移植分支，遵循 GPL-3.0-only。ATVV 协议参数提取自上游 `ATVVProtocol.swift` 与
+`XiaomiBluetoothBridge.swift`。
+
+## 原理
+
+```
+遥控器 (BLE) ──ATVV Audio 通知──> BlueZ ──> 本程序
+                                            ├─ IMA/DVI ADPCM 解码 (16kHz/单声道)
+                                            ├─ 三点平滑 + 限幅
+                                            └─> PulseAudio/PipeWire 虚拟 sink
+                                                  └─> 应用选择「Monitor of Xiaomi-Remote-Mic」当麦克风
+遥控器语音键 (HID F5) ──> evdev 监听 ──> 开麦/关麦指令 (0x0C/0x0D)
+```
+
+- 方向键/OK 等其余按键由内核 HOGP 栈直接当标准键盘用，不需要额外驱动
+- 语音只在按住语音键期间传输，松手即停（硬件行为，不可更改）
+- Linux 下遥控器的返回键、音量键不会被内核丢弃，13 个键全部可用
+
+## 依赖
+
+- Ubuntu 22.04+（或任何 BlueZ + PulseAudio/PipeWire 的桌面）
+- 系统包：`libpulse-dev libdbus-1-dev pkg-config build-essential`
+- Rust stable（rustup 安装）
+- 用户需在 `bluetooth` 和 `input` 组：
+  `sudo usermod -aG bluetooth,input $USER`（重新登录生效）
+
+## 构建
+
+```bash
+cargo build --release
+# 产物：target/release/xiaomi-remote-mic
+```
+
+## 使用
+
+1. 在系统蓝牙设置里配对遥控器（首次：长按遥控器「主页 + 菜单」进入配对）
+2. 运行：
+
+```bash
+# 默认按「小米蓝牙语音遥控器」名称查找
+./target/release/xiaomi-remote-mic
+
+# 指定名称片段与增益（-24 ~ 24 dB）
+./target/release/xiaomi-remote-mic --gain 6
+```
+
+3. 在任意应用（微信输入法、Vokie、Chears、Whisper 客户端等）里把输入设备选为
+   **Monitor of Xiaomi-Remote-Mic**，点输入框 → 按住遥控器语音键说话 → 松手出字。
+
+## 参数
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--name` | 小米蓝牙语音遥控器 | 蓝牙设备名称匹配片段 |
+| `--gain` | 0 | 输出增益 dB，放大人声同时放大底噪，建议 0~12 |
+
+## 环境变量
+
+`RUST_LOG=debug` 输出协议层调试日志。
+
+## 已知边界
+
+- 仅支持遥控器声明 16kHz 编解码（RC001/RC003 默认满足）；8kHz 自动倍频但音质差
+- ARN9 固件（型号串含 ARN9）自动切换低半字节优先解码
+- 需要图形会话（pactl 依赖用户态音频服务）

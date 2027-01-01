@@ -1,0 +1,21 @@
+[package]
+name = "xiaomi-remote-mic"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Xiaomi Bluetooth Remote 2/2 Pro voice mic bridge for Linux (ATVV over BLE)"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+bluer = { version = "0.17", features = ["full"] }
+libpulse-binding = "2"
+libpulse-simple-binding = "2"
+evdev = "0.12"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+lto = true
+strip = true
