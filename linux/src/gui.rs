@@ -5,7 +5,8 @@
 //!
 //! 版式与概念对齐原版 SayAll：
 //! - 「识别时间」区：双击等待时间 / 长按判定时间，全部按键共用
-//! - 每键三手势（单击/双击/长按），动作类型：无 / 启动命令 / 模拟组合键
+//! - 每键四手势（单击/双击/长按/按住），动作类型：无 / 启动命令 / 模拟组合键
+//! - 「按住」对齐原版 hold profile：重复单击 / 模拟按键持续 / 长按后按住
 
 use crate::mapping::{self, Action, Mapping};
 use anyhow::Result;
@@ -19,6 +20,8 @@ pub struct MappingApp {
     learn_dev: Option<evdev::Device>,
     learn_hint: String,
     status: String,
+    /// 守护进程按键连接状态（读 status 文件）
+    dev_status: Option<String>,
     rows: Vec<u16>,
 }
 
@@ -89,6 +92,7 @@ impl MappingApp {
             learn_dev: None,
             learn_hint: String::new(),
             status: String::new(),
+            dev_status: None,
             rows,
         }
     }
@@ -115,6 +119,8 @@ fn action_editor(ui: &mut egui::Ui, action: &mut Action, uid: &str) {
             .selected_text(match kind.as_str() {
                 "exec" => "命令",
                 "keys" => "按键",
+                "text" => "常用语",
+                "mouse" => "鼠标",
                 _ => "无",
             })
             .width(62.0)
@@ -122,12 +128,16 @@ fn action_editor(ui: &mut egui::Ui, action: &mut Action, uid: &str) {
                 ui.selectable_value(&mut kind, "none".to_string(), "无");
                 ui.selectable_value(&mut kind, "exec".to_string(), "命令");
                 ui.selectable_value(&mut kind, "keys".to_string(), "按键");
+                ui.selectable_value(&mut kind, "text".to_string(), "常用语");
+                ui.selectable_value(&mut kind, "mouse".to_string(), "鼠标");
             });
         action.kind = kind;
         let enabled = action.kind != "none";
         let hint = match action.kind.as_str() {
             "exec" => "如 gnome-calculator",
             "keys" => "如 ctrl+alt+t",
+            "text" => "要输入的文字",
+            "mouse" => "up/down/left/right/click",
             _ => "—",
         };
         ui.add_enabled(
@@ -136,6 +146,46 @@ fn action_editor(ui: &mut egui::Ui, action: &mut Action, uid: &str) {
                 .desired_width(130.0)
                 .hint_text(hint),
         );
+    });
+}
+
+/// 按住手势格：模式下拉 + 参数输入（对齐原版 hold profile）。
+fn hold_editor(ui: &mut egui::Ui, cfg: &mut crate::mapping::HoldConfig, uid: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let mut mode = if cfg.mode.is_empty() { "none".to_string() } else { cfg.mode.clone() };
+        egui::ComboBox::from_id_salt(uid)
+            .selected_text(match mode.as_str() {
+                "repeat" => "重复单击",
+                "hold" => "模拟按键",
+                "long_hold" => "长按后按住",
+                _ => "无",
+            })
+            .width(78.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut mode, "none".to_string(), "无");
+                ui.selectable_value(&mut mode, "repeat".to_string(), "重复单击");
+                ui.selectable_value(&mut mode, "hold".to_string(), "模拟按键");
+                ui.selectable_value(&mut mode, "long_hold".to_string(), "长按后按住");
+            });
+        cfg.mode = mode;
+        match cfg.mode.as_str() {
+            "repeat" => {
+                ui.small("按住时重复执行单击动作");
+            }
+            m if m == "hold" || m == "long_hold" => {
+                let hint = if m == "hold" { "按键，松手释放" } else { "长按时间后按住" };
+                ui.add_enabled(
+                    true,
+                    egui::TextEdit::singleline(&mut cfg.action.value)
+                        .desired_width(96.0)
+                        .hint_text(hint),
+                );
+            }
+            _ => {
+                ui.add_enabled(false, egui::TextEdit::singleline(&mut String::new()).desired_width(96.0));
+            }
+        }
     });
 }
 
@@ -166,6 +216,8 @@ fn card(ui: &mut egui::Ui, title: &str, subtitle: &str, add_body: impl FnOnce(&m
 
 impl eframe::App for MappingApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 轮询守护进程状态（对齐原版状态文案）
+        self.dev_status = mapping::read_status();
         // 学习模式：轮询 evdev（只读，不 grab）
         if self.learning {
             let mut captured: Vec<u16> = Vec::new();
@@ -260,6 +312,26 @@ impl eframe::App for MappingApp {
             if !self.status.is_empty() {
                 ui.colored_label(egui::Color32::from_rgb(38, 130, 66), &self.status);
             }
+            match self.dev_status.as_deref() {
+                Some("connected") => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(38, 130, 66),
+                        "● 按键功能已连接",
+                    );
+                }
+                Some("waiting") => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(224, 138, 0),
+                        "◌ 正在等待遥控器按键连接",
+                    );
+                }
+                _ => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(140, 130, 110),
+                        "○ 按键映射未启用（守护进程未运行）",
+                    );
+                }
+            }
             ui.add_space(6.0);
         });
 
@@ -269,6 +341,7 @@ impl eframe::App for MappingApp {
                 card(ui, "识别时间", "全部普通按键共用以下识别时间。", |ui| {
                     let mut double_ms = self.local.timings.double_ms as f32;
                     let mut long_ms = self.local.timings.long_ms as f32;
+                    let mut repeat_ms = self.local.timings.repeat_ms as f32;
                     ui.add(
                         egui::Slider::new(&mut double_ms, 100.0..=500.0)
                             .text("双击等待时间")
@@ -279,16 +352,37 @@ impl eframe::App for MappingApp {
                             .text("长按判定时间")
                             .suffix(" ms"),
                     );
-                    ui.small("设置了双击的按键，单击会稍等片刻以区分双击。");
+                    ui.add(
+                        egui::Slider::new(&mut repeat_ms, 30.0..=300.0)
+                            .text("按键速度（按住重复间隔）")
+                            .suffix(" ms"),
+                    );
+                    ui.small("设置了双击的按键，单击会稍等片刻以区分双击；设置了长按的按键，按住重复会停用。");
                     self.local.timings.double_ms = double_ms.round() as u32;
                     self.local.timings.long_ms = long_ms.round() as u32;
+                    self.local.timings.repeat_ms = repeat_ms.round() as u32;
                 });
+
+                // —— 鼠标 ——
+                card(
+                    ui,
+                    "鼠标",
+                    "鼠标动作默认移动一次；把「按住」设为重复执行后可连续移动，按住越久移动越快（最高 5 倍），松手停止。",
+                    |ui| {
+                        let mut md = self.local.timings.mouse_distance as f32;
+                        ui.add(
+                            egui::Slider::new(&mut md, 1.0..=100.0).text("每次移动").suffix(" 点"),
+                        );
+                        ui.small("鼠标动作填 up / down / left / right（可加 \":距离\"，如 left:40），或 click（移动后按 OK 单击）。");
+                        self.local.timings.mouse_distance = md.round() as u32;
+                    },
+                );
 
                 // —— 键位映射 ——
                 card(
                     ui,
                     "键位映射",
-                    "配置了手势的按键由本程序接管；三个手势都为「无」的按键原样透传给系统。语音键固定为按住说话。",
+                    "配置了手势的按键由本程序接管；全部手势为「无」的按键原样透传给系统。语音键固定为按住说话。设置了长按的按键，「按住：重复单击」会停用。",
                     |ui| {
                         let configured =
                             self.local.keys.values().filter(|k| !k.is_empty()).count();
@@ -301,14 +395,15 @@ impl eframe::App for MappingApp {
                         }
                         egui::Grid::new("mapping_grid")
                             .striped(true)
-                            .num_columns(4)
+                            .num_columns(5)
                             .spacing([18.0, 10.0])
-                            .min_col_width(200.0)
+                            .min_col_width(170.0)
                             .show(ui, |ui| {
                                 ui.strong("按键");
                                 ui.strong("单击");
                                 ui.strong("双击");
                                 ui.strong("长按");
+                                ui.strong("按住");
                                 ui.end_row();
 
                                 let codes: Vec<u16> = self.rows.iter().copied().collect();
@@ -322,6 +417,7 @@ impl eframe::App for MappingApp {
                                             egui::Color32::from_rgb(53, 132, 228),
                                             "固定功能：按住说话（PTT），不可映射",
                                         );
+                                        ui.label("");
                                         ui.label("");
                                         ui.label("");
                                         ui.end_row();
@@ -339,14 +435,19 @@ impl eframe::App for MappingApp {
                                         egui::RichText::new(label)
                                     };
                                     ui.add_sized(
-                                        [180.0, 20.0],
+                                        [150.0, 20.0],
                                         egui::Label::new(name_text).truncate(),
                                     );
                                     let kc = self.local.keys.entry(key_str).or_default();
+                                    let long_set = !kc.long_press.is_none();
                                     let base = format!("k{i}_");
                                     action_editor(ui, &mut kc.click, &format!("{base}c"));
                                     action_editor(ui, &mut kc.double_click, &format!("{base}d"));
                                     action_editor(ui, &mut kc.long_press, &format!("{base}l"));
+                                    hold_editor(ui, &mut kc.hold, &format!("{base}h"));
+                                    if long_set && kc.hold.mode == "repeat" {
+                                        ui.small("⚠ 设置了长按，按住重复已停用");
+                                    }
                                     ui.end_row();
                                 }
                             });

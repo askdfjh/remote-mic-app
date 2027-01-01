@@ -8,9 +8,10 @@ use std::path::PathBuf;
 /// 单个手势绑定的动作。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Action {
-    /// "none" | "exec" | "keys"
+    /// "none" | "exec"（命令/打开 App）| "keys"（模拟组合键）| "text"（常用语）| "mouse"（鼠标）
     pub kind: String,
-    /// exec 时为 shell 命令；keys 时为组合键（如 "ctrl+alt+t"）；none 时忽略
+    /// exec: shell 命令；keys: 组合键（"ctrl+alt+t"）；text: 要输入的文本；
+    /// mouse: "up"/"down"/"left"/"right"/"click"（可选 ":距离"）
     #[serde(default)]
     pub value: String,
 }
@@ -22,11 +23,31 @@ impl Action {
     pub fn is_none(&self) -> bool {
         self.kind == "none"
     }
+    pub fn is_empty_value(&self) -> bool {
+        self.value.trim().is_empty()
+    }
 }
 
 impl Default for Action {
     fn default() -> Self {
         Self::none()
+    }
+}
+
+/// 按住手势的模式（对齐原版 hold profile）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct HoldConfig {
+    /// "none" 不启用 | "repeat" 按住重复单击动作 | "hold" 按住模拟按键持续 | "long_hold" 长按后按住模拟键
+    #[serde(default)]
+    pub mode: String,
+    /// "hold"/"long_hold" 时要持续按住的组合键（取第一个键码）
+    #[serde(default)]
+    pub action: Action,
+}
+
+impl HoldConfig {
+    pub fn is_none(&self) -> bool {
+        self.mode == "none" || self.mode.is_empty()
     }
 }
 
@@ -39,12 +60,17 @@ pub struct KeyConfig {
     pub double_click: Action,
     #[serde(default)]
     pub long_press: Action,
+    #[serde(default)]
+    pub hold: HoldConfig,
 }
 
 impl KeyConfig {
-    /// 三个手势都没配置 → 该键直接透传给系统（保持原生键盘行为）。
+    /// 所有手势都没配置 → 该键直接透传给系统（保持原生键盘行为）。
     pub fn is_empty(&self) -> bool {
-        self.click.is_none() && self.double_click.is_none() && self.long_press.is_none()
+        self.click.is_none()
+            && self.double_click.is_none()
+            && self.long_press.is_none()
+            && self.hold.is_none()
     }
 }
 
@@ -55,6 +81,12 @@ pub struct Timings {
     pub double_ms: u32,
     #[serde(default = "default_long_ms")]
     pub long_ms: u32,
+    /// 按键速度：按住重复的间隔（毫秒，越小越快）
+    #[serde(default = "default_repeat_ms")]
+    pub repeat_ms: u32,
+    /// 鼠标每次移动距离（1–100 点，默认 20，对齐原版）
+    #[serde(default = "default_mouse_distance")]
+    pub mouse_distance: u32,
 }
 
 fn default_double_ms() -> u32 {
@@ -63,10 +95,21 @@ fn default_double_ms() -> u32 {
 fn default_long_ms() -> u32 {
     600
 }
+fn default_repeat_ms() -> u32 {
+    100
+}
+fn default_mouse_distance() -> u32 {
+    20
+}
 
 impl Default for Timings {
     fn default() -> Self {
-        Self { double_ms: default_double_ms(), long_ms: default_long_ms() }
+        Self {
+            double_ms: default_double_ms(),
+            long_ms: default_long_ms(),
+            repeat_ms: default_repeat_ms(),
+            mouse_distance: default_mouse_distance(),
+        }
     }
 }
 
@@ -90,6 +133,24 @@ impl Mapping {
 pub fn config_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     PathBuf::from(home).join(".config/xiaomi-remote-mic/mapping.toml")
+}
+
+/// 守护进程状态文件（GUI 读取显示）。
+pub fn status_path() -> PathBuf {
+    config_path().with_file_name("status")
+}
+
+/// 守护进程写入当前按键连接状态（"connected" | "waiting"）。
+pub fn write_status(s: &str) {
+    if let Some(dir) = config_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(status_path(), s);
+}
+
+/// GUI 读取状态（文件不存在返回 None）。
+pub fn read_status() -> Option<String> {
+    std::fs::read_to_string(status_path()).ok().map(|s| s.trim().to_string())
 }
 
 pub fn load() -> Mapping {
@@ -205,6 +266,29 @@ pub fn parse_combo(combo: &str) -> Option<Vec<u16>> {
     if codes.is_empty() { None } else { Some(codes) }
 }
 
+/// 鼠标动作解析："up" / "left:40" / "click" → (方向或点击, 距离)。
+/// 返回 None 表示无效。
+pub fn parse_mouse(value: &str) -> Option<(String, u32)> {
+    let lowered = value.trim().to_lowercase();
+    let mut parts = lowered.splitn(2, ':');
+    let dir = parts.next()?.trim().to_string();
+    let dist: u32 = match parts.next() {
+        Some(d) => d.trim().parse().ok()?,
+        None => 0,
+    };
+    match dir.as_str() {
+        "up" | "down" | "left" | "right" => {
+            if dist > 100 {
+                None
+            } else {
+                Some((dir, if dist == 0 { 0 } else { dist })) // 距离 0 = 用全局默认
+            }
+        }
+        "click" if dist == 0 => Some((dir, 0)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,11 +309,44 @@ mod tests {
             click: Action { kind: "exec".into(), value: "firefox".into() },
             double_click: Action::none(),
             long_press: Action { kind: "keys".into(), value: "ctrl+alt+t".into() },
+            hold: Default::default(),
         };
         m.keys.insert("116".into(), kc);
         let s = toml::to_string_pretty(&m).unwrap();
         let m2: Mapping = toml::from_str(&s).unwrap();
         assert_eq!(m, m2);
         assert!(!m2.get(116).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_text_mouse_roundtrip() {
+        let mut m = Mapping::default();
+        m.keys.insert(
+            "28".into(),
+            KeyConfig {
+                click: Action { kind: "text".into(), value: "你好，世界".into() },
+                double_click: Action::none(),
+                long_press: Action::none(),
+                hold: HoldConfig {
+                    mode: "repeat".into(),
+                    action: Action { kind: "mouse".into(), value: "up".into() },
+                },
+            },
+        );
+        let s = toml::to_string_pretty(&m).unwrap();
+        let m2: Mapping = toml::from_str(&s).unwrap();
+        let kc = m2.get(28).unwrap();
+        assert_eq!(kc.click.value, "你好，世界");
+        assert_eq!(kc.hold.action.kind, "mouse");
+        assert!(!kc.is_empty());
+    }
+
+    #[test]
+    fn test_parse_mouse() {
+        assert_eq!(parse_mouse("up"), Some(("up".into(), 0)));
+        assert_eq!(parse_mouse("left:40"), Some(("left".into(), 40)));
+        assert_eq!(parse_mouse("click"), Some(("click".into(), 0)));
+        assert_eq!(parse_mouse("right:101"), None);
+        assert_eq!(parse_mouse("跳"), None);
     }
 }
