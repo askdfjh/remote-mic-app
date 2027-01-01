@@ -3,10 +3,15 @@
 //! 不触碰 BLE/音频，只编辑映射配置文件；守护进程监听文件变化自动热重载。
 //! 键值学习由本进程自己打开 evdev 只读监听（不 grab，不影响守护进程）。
 //!
-//! 版式与概念对齐原版 SayAll：
-//! - 「识别时间」区：双击等待时间 / 长按判定时间，全部按键共用
-//! - 每键四手势（单击/双击/长按/按住），动作类型：无 / 启动命令 / 模拟组合键
+//! 版式对齐原版 SayAll：
+//! - 「识别时间」区：双击 / 长按 / 按键速度，全部按键共用
+//! - 「鼠标」区：移动距离
+//! - 「键位映射」表格：按键 / 单击 / 双击 / 长按 / 按住 五列，列内控件统一宽度垂直对齐
+//! - 每键四手势，动作类型：无 / 命令 / 按键 / 常用语 / 鼠标
 //! - 「按住」对齐原版 hold profile：重复单击 / 模拟按键持续 / 长按后按住
+//!
+//! 视觉规范：GNOME 浅色，动作列统一「下拉 64 + 输入 116」结构，
+//! 说明文字放卡片底部统一行，不挤进格子里。
 
 use crate::mapping::{self, Action, Mapping};
 use anyhow::Result;
@@ -80,6 +85,11 @@ fn configure_style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+// —— 列宽常量：所有动作列共用同一结构，保证垂直对齐 ——
+const COMBO_W: f32 = 64.0;
+const INPUT_W: f32 = 116.0;
+const KEYCOL_W: f32 = 120.0;
+
 impl MappingApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         load_cjk_fonts(&cc.egui_ctx);
@@ -110,80 +120,98 @@ fn collect_rows(m: &Mapping) -> Vec<u16> {
     set
 }
 
-/// 单个动作格：类型下拉 + 输入框常驻（「无」时置灰显示占位提示）。
+/// 动作类型下拉（统一宽度）。
+fn kind_combo(ui: &mut egui::Ui, kind: &mut String, uid: &str) {
+    let selected = match kind.as_str() {
+        "exec" => "命令",
+        "keys" => "按键",
+        "text" => "常用语",
+        "mouse" => "鼠标",
+        _ => "无",
+    };
+    egui::ComboBox::from_id_salt(uid)
+        .selected_text(selected)
+        .width(COMBO_W)
+        .show_ui(ui, |ui| {
+            ui.set_min_width(88.0);
+            ui.selectable_value(kind, "none".to_string(), "无");
+            ui.selectable_value(kind, "exec".to_string(), "命令");
+            ui.selectable_value(kind, "keys".to_string(), "按键");
+            ui.selectable_value(kind, "text".to_string(), "常用语");
+            ui.selectable_value(kind, "mouse".to_string(), "鼠标");
+        });
+}
+
+/// 动作格：类型下拉 + 输入框，「无」时输入框置灰显示占位。
 fn action_editor(ui: &mut egui::Ui, action: &mut Action, uid: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let mut kind = action.kind.clone();
-        egui::ComboBox::from_id_salt(uid)
-            .selected_text(match kind.as_str() {
-                "exec" => "命令",
-                "keys" => "按键",
-                "text" => "常用语",
-                "mouse" => "鼠标",
-                _ => "无",
-            })
-            .width(62.0)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut kind, "none".to_string(), "无");
-                ui.selectable_value(&mut kind, "exec".to_string(), "命令");
-                ui.selectable_value(&mut kind, "keys".to_string(), "按键");
-                ui.selectable_value(&mut kind, "text".to_string(), "常用语");
-                ui.selectable_value(&mut kind, "mouse".to_string(), "鼠标");
-            });
-        action.kind = kind;
+        kind_combo(ui, &mut action.kind, uid);
         let enabled = action.kind != "none";
         let hint = match action.kind.as_str() {
-            "exec" => "如 gnome-calculator",
+            "exec" => "命令，如 firefox",
             "keys" => "如 ctrl+alt+t",
             "text" => "要输入的文字",
-            "mouse" => "up/down/left/right/click",
+            "mouse" => "up/down/click",
             _ => "—",
         };
         ui.add_enabled(
             enabled,
             egui::TextEdit::singleline(&mut action.value)
-                .desired_width(130.0)
+                .desired_width(INPUT_W)
                 .hint_text(hint),
         );
     });
 }
 
-/// 按住手势格：模式下拉 + 参数输入（对齐原版 hold profile）。
+/// 按住格：模式下拉 + 参数输入（同一列宽结构）。
 fn hold_editor(ui: &mut egui::Ui, cfg: &mut crate::mapping::HoldConfig, uid: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let mut mode = if cfg.mode.is_empty() { "none".to_string() } else { cfg.mode.clone() };
+        let selected = match mode.as_str() {
+            "repeat" => "重复",
+            "hold" => "按住键",
+            "long_hold" => "长按按住",
+            _ => "无",
+        };
         egui::ComboBox::from_id_salt(uid)
-            .selected_text(match mode.as_str() {
-                "repeat" => "重复单击",
-                "hold" => "模拟按键",
-                "long_hold" => "长按后按住",
-                _ => "无",
-            })
-            .width(78.0)
+            .selected_text(selected)
+            .width(COMBO_W)
             .show_ui(ui, |ui| {
+                ui.set_min_width(96.0);
                 ui.selectable_value(&mut mode, "none".to_string(), "无");
-                ui.selectable_value(&mut mode, "repeat".to_string(), "重复单击");
-                ui.selectable_value(&mut mode, "hold".to_string(), "模拟按键");
-                ui.selectable_value(&mut mode, "long_hold".to_string(), "长按后按住");
+                ui.selectable_value(&mut mode, "repeat".to_string(), "重复");
+                ui.selectable_value(&mut mode, "hold".to_string(), "按住键");
+                ui.selectable_value(&mut mode, "long_hold".to_string(), "长按按住");
             });
         cfg.mode = mode;
         match cfg.mode.as_str() {
             "repeat" => {
-                ui.small("按住时重复执行单击动作");
+                // 输入框占位保持列结构（连发的就是上面配置的单击动作）
+                ui.add_enabled(
+                    false,
+                    egui::TextEdit::singleline(&mut String::new())
+                        .desired_width(INPUT_W)
+                        .hint_text("连发单击动作"),
+                );
             }
             m if m == "hold" || m == "long_hold" => {
-                let hint = if m == "hold" { "按键，松手释放" } else { "长按时间后按住" };
+                let hint = if m == "hold" { "松手释放，如 up" } else { "长按后按住，如 up" };
                 ui.add_enabled(
                     true,
                     egui::TextEdit::singleline(&mut cfg.action.value)
-                        .desired_width(96.0)
+                        .desired_width(INPUT_W)
                         .hint_text(hint),
                 );
             }
             _ => {
-                ui.add_enabled(false, egui::TextEdit::singleline(&mut String::new()).desired_width(96.0));
+                ui.add_enabled(
+                    false,
+                    egui::TextEdit::singleline(&mut String::new())
+                        .desired_width(INPUT_W)
+                        .hint_text("—"),
+                );
             }
         }
     });
@@ -196,28 +224,59 @@ fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(btn)
 }
 
-/// 区块卡片容器。
+/// 状态徽章：圆点 + 文案，带浅色底。
+fn status_badge(ui: &mut egui::Ui, text: &str, dot: egui::Color32, bg: egui::Color32) {
+    egui::Frame::default()
+        .fill(bg)
+        .rounding(egui::Rounding::same(12.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("●").color(dot).size(11.0));
+                ui.label(egui::RichText::new(text).size(12.5));
+            });
+        });
+}
+
+/// 区块卡片容器：标题行（标题 + 右侧可选说明）。
 fn card(ui: &mut egui::Ui, title: &str, subtitle: &str, add_body: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::default()
         .fill(egui::Color32::from_rgb(250, 250, 249))
         .rounding(egui::Rounding::same(10.0))
         .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(222, 221, 218)))
-        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
-        .outer_margin(egui::Margin::symmetric(0.0, 6.0))
+        .inner_margin(egui::Margin::symmetric(16.0, 12.0))
+        .outer_margin(egui::Margin::symmetric(0.0, 8.0))
         .show(ui, |ui| {
-            ui.strong(egui::RichText::new(title).size(16.0));
-            if !subtitle.is_empty() {
-                ui.small(subtitle);
-            }
-            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.strong(egui::RichText::new(title).size(16.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !subtitle.is_empty() {
+                        ui.small(egui::RichText::new(subtitle)
+                            .color(egui::Color32::from_rgb(120, 118, 112)));
+                    }
+                });
+            });
+            ui.add_space(6.0);
             add_body(ui);
         });
 }
 
+/// 统一宽度的滑块行（标签 + 滑块同行对齐）。
+fn slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    val: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).size(14.0));
+        ui.add_sized([320.0, 20.0], egui::Slider::new(val, range).suffix(suffix).text(""));
+    });
+}
+
 impl eframe::App for MappingApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 轮询守护进程状态（对齐原版状态文案）
-        self.dev_status = mapping::read_status();
         // 学习模式：轮询 evdev（只读，不 grab）
         if self.learning {
             let mut captured: Vec<u16> = Vec::new();
@@ -304,85 +363,84 @@ impl eframe::App for MappingApp {
                     }
                 });
             });
-            if self.learning {
-                ui.colored_label(egui::Color32::from_rgb(53, 132, 228), &self.learn_hint);
-            } else if !self.learn_hint.is_empty() {
-                ui.label(&self.learn_hint);
-            }
-            if !self.status.is_empty() {
-                ui.colored_label(egui::Color32::from_rgb(38, 130, 66), &self.status);
-            }
-            match self.dev_status.as_deref() {
-                Some("connected") => {
-                    ui.colored_label(
+            ui.add_space(2.0);
+            // 状态条（徽章样式，统一排一行）
+            ui.horizontal(|ui| {
+                if self.learning {
+                    status_badge(
+                        ui,
+                        &self.learn_hint,
+                        egui::Color32::from_rgb(53, 132, 228),
+                        egui::Color32::from_rgb(232, 241, 252),
+                    );
+                } else if !self.learn_hint.is_empty() {
+                    ui.label(&self.learn_hint);
+                }
+                if !self.status.is_empty() {
+                    status_badge(
+                        ui,
+                        &self.status,
                         egui::Color32::from_rgb(38, 130, 66),
-                        "● 按键功能已连接",
+                        egui::Color32::from_rgb(230, 244, 233),
                     );
                 }
-                Some("waiting") => {
-                    ui.colored_label(
+                match self.dev_status.as_deref() {
+                    Some("connected") => status_badge(
+                        ui,
+                        "按键功能已连接",
+                        egui::Color32::from_rgb(38, 130, 66),
+                        egui::Color32::from_rgb(230, 244, 233),
+                    ),
+                    Some("waiting") => status_badge(
+                        ui,
+                        "正在等待遥控器按键连接",
                         egui::Color32::from_rgb(224, 138, 0),
-                        "◌ 正在等待遥控器按键连接",
-                    );
-                }
-                _ => {
-                    ui.colored_label(
+                        egui::Color32::from_rgb(253, 244, 226),
+                    ),
+                    _ => status_badge(
+                        ui,
+                        "按键映射未启用（守护进程未运行）",
                         egui::Color32::from_rgb(140, 130, 110),
-                        "○ 按键映射未启用（守护进程未运行）",
-                    );
+                        egui::Color32::from_rgb(242, 241, 239),
+                    ),
                 }
-            }
+            });
             ui.add_space(6.0);
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 // —— 识别时间 ——
-                card(ui, "识别时间", "全部普通按键共用以下识别时间。", |ui| {
+                card(ui, "识别时间", "全部普通按键共用", |ui| {
                     let mut double_ms = self.local.timings.double_ms as f32;
                     let mut long_ms = self.local.timings.long_ms as f32;
                     let mut repeat_ms = self.local.timings.repeat_ms as f32;
-                    ui.add(
-                        egui::Slider::new(&mut double_ms, 100.0..=500.0)
-                            .text("双击等待时间")
-                            .suffix(" ms"),
+                    slider_row(ui, "双击等待时间", &mut double_ms, 100.0..=500.0, " ms");
+                    slider_row(ui, "长按判定时间", &mut long_ms, 300.0..=1500.0, " ms");
+                    slider_row(ui, "按键速度", &mut repeat_ms, 30.0..=300.0, " ms");
+                    ui.small(
+                        "设置了双击的按键，单击会稍等片刻以区分双击；设置了长按的按键，按住重复会停用。",
                     );
-                    ui.add(
-                        egui::Slider::new(&mut long_ms, 300.0..=1500.0)
-                            .text("长按判定时间")
-                            .suffix(" ms"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut repeat_ms, 30.0..=300.0)
-                            .text("按键速度（按住重复间隔）")
-                            .suffix(" ms"),
-                    );
-                    ui.small("设置了双击的按键，单击会稍等片刻以区分双击；设置了长按的按键，按住重复会停用。");
                     self.local.timings.double_ms = double_ms.round() as u32;
                     self.local.timings.long_ms = long_ms.round() as u32;
                     self.local.timings.repeat_ms = repeat_ms.round() as u32;
                 });
 
                 // —— 鼠标 ——
-                card(
-                    ui,
-                    "鼠标",
-                    "鼠标动作默认移动一次；把「按住」设为重复执行后可连续移动，按住越久移动越快（最高 5 倍），松手停止。",
-                    |ui| {
-                        let mut md = self.local.timings.mouse_distance as f32;
-                        ui.add(
-                            egui::Slider::new(&mut md, 1.0..=100.0).text("每次移动").suffix(" 点"),
-                        );
-                        ui.small("鼠标动作填 up / down / left / right（可加 \":距离\"，如 left:40），或 click（移动后按 OK 单击）。");
-                        self.local.timings.mouse_distance = md.round() as u32;
-                    },
-                );
+                card(ui, "鼠标", "连续移动需把「按住」设为重复", |ui| {
+                    let mut md = self.local.timings.mouse_distance as f32;
+                    slider_row(ui, "每次移动", &mut md, 1.0..=100.0, " 点");
+                    ui.small(
+                        "鼠标动作填 up / down / left / right（可带 \":距离\"，如 left:40）或 click；按住越久移动越快（最高 5 倍），松手停止。",
+                    );
+                    self.local.timings.mouse_distance = md.round() as u32;
+                });
 
                 // —— 键位映射 ——
                 card(
                     ui,
                     "键位映射",
-                    "配置了手势的按键由本程序接管；全部手势为「无」的按键原样透传给系统。语音键固定为按住说话。设置了长按的按键，「按住：重复单击」会停用。",
+                    "全部手势为「无」的按键原样透传；语音键固定按住说话",
                     |ui| {
                         let configured =
                             self.local.keys.values().filter(|k| !k.is_empty()).count();
@@ -396,14 +454,19 @@ impl eframe::App for MappingApp {
                         egui::Grid::new("mapping_grid")
                             .striped(true)
                             .num_columns(5)
-                            .spacing([18.0, 10.0])
-                            .min_col_width(170.0)
+                            .spacing([16.0, 8.0])
                             .show(ui, |ui| {
-                                ui.strong("按键");
-                                ui.strong("单击");
-                                ui.strong("双击");
-                                ui.strong("长按");
-                                ui.strong("按住");
+                                // 表头（与列内容同宽对齐）
+                                ui.add_sized(
+                                    [KEYCOL_W, 20.0],
+                                    egui::Label::new(egui::RichText::new("按键").strong()),
+                                );
+                                for h in ["单击", "双击", "长按", "按住"] {
+                                    ui.add_sized(
+                                        [COMBO_W + INPUT_W + 12.0, 20.0],
+                                        egui::Label::new(egui::RichText::new(h).strong()),
+                                    );
+                                }
                                 ui.end_row();
 
                                 let codes: Vec<u16> = self.rows.iter().copied().collect();
@@ -412,14 +475,23 @@ impl eframe::App for MappingApp {
                                     let key_str = code.to_string();
                                     let label = mapping::key_label(*code, &self.local);
                                     if is_voice {
-                                        ui.label(egui::RichText::new(label).strong());
-                                        ui.colored_label(
-                                            egui::Color32::from_rgb(53, 132, 228),
-                                            "固定功能：按住说话（PTT），不可映射",
+                                        ui.add_sized(
+                                            [KEYCOL_W, 20.0],
+                                            egui::Label::new(egui::RichText::new(label).strong()),
                                         );
-                                        ui.label("");
-                                        ui.label("");
-                                        ui.label("");
+                                        ui.add_sized(
+                                            [COMBO_W + INPUT_W + 12.0, 20.0],
+                                            egui::Label::new(egui::RichText::new(
+                                                "固定功能：按住说话（PTT），不可映射",
+                                            )
+                                            .color(egui::Color32::from_rgb(53, 132, 228))),
+                                        );
+                                        for _ in 0..3 {
+                                            ui.add_sized(
+                                                [COMBO_W + INPUT_W + 12.0, 20.0],
+                                                egui::Label::new(""),
+                                            );
+                                        }
                                         ui.end_row();
                                         continue;
                                     }
@@ -435,22 +507,22 @@ impl eframe::App for MappingApp {
                                         egui::RichText::new(label)
                                     };
                                     ui.add_sized(
-                                        [150.0, 20.0],
+                                        [KEYCOL_W, 20.0],
                                         egui::Label::new(name_text).truncate(),
                                     );
                                     let kc = self.local.keys.entry(key_str).or_default();
-                                    let long_set = !kc.long_press.is_none();
                                     let base = format!("k{i}_");
                                     action_editor(ui, &mut kc.click, &format!("{base}c"));
                                     action_editor(ui, &mut kc.double_click, &format!("{base}d"));
                                     action_editor(ui, &mut kc.long_press, &format!("{base}l"));
                                     hold_editor(ui, &mut kc.hold, &format!("{base}h"));
-                                    if long_set && kc.hold.mode == "repeat" {
-                                        ui.small("⚠ 设置了长按，按住重复已停用");
-                                    }
                                     ui.end_row();
                                 }
                             });
+                        ui.add_space(4.0);
+                        ui.small(
+                            "「按住」模式：重复 = 按住时按按键速度连发单击动作；按住键 = 按住期间持续按住该键，松手释放；长按按住 = 达到长按时间后持续按住。",
+                        );
                     },
                 );
 
@@ -459,9 +531,11 @@ impl eframe::App for MappingApp {
             });
         });
 
-        // 学习模式需要轮询，保持重绘
+        // 学习模式与状态轮询需要持续重绘
         if self.learning {
             ctx.request_repaint_after(Duration::from_millis(30));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 }
@@ -472,8 +546,8 @@ pub fn run_gui_blocking() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             // GNOME 标题栏字体回退不了 CJK（会显示方框），标题用英文
             .with_title("Xiaomi Remote - Key Mapping")
-            .with_inner_size([960.0, 680.0])
-            .with_min_inner_size([780.0, 520.0]),
+            .with_inner_size([1000.0, 720.0])
+            .with_min_inner_size([820.0, 540.0]),
         ..Default::default()
     };
     eframe::run_native(
