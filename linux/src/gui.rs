@@ -1,22 +1,22 @@
-//! 键位映射设置窗口（egui/eframe）。
+//! 键位映射设置窗口（独立进程，egui/eframe）。
 //!
-//! 每行一个遥控器按键，三列手势（单击/双击/长按），
-//! 每格可选动作类型：无 / 启动命令 / 模拟组合键。
-//! 「键值学习」模式下按遥控器任意键即可添加该键的配置行。
+//! 不触碰 BLE/音频，只编辑映射配置文件；守护进程监听文件变化自动热重载。
+//! 键值学习由本进程自己打开 evdev 只读监听（不 grab，不影响守护进程）。
+//!
+//! 版式与概念对齐原版 SayAll：
+//! - 「识别时间」区：双击等待时间 / 长按判定时间，全部按键共用
+//! - 每键三手势（单击/双击/长按），动作类型：无 / 启动命令 / 模拟组合键
 
 use crate::mapping::{self, Action, Mapping};
 use anyhow::Result;
 use eframe::egui;
-use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 pub struct MappingApp {
-    /// GUI 本地编辑副本；「保存并应用」时写入共享配置与 TOML 文件
+    /// GUI 本地编辑副本；「保存」时写入 TOML（守护进程自动热重载）
     local: Mapping,
-    shared: Arc<Mutex<Mapping>>,
-    learn_rx: mpsc::Receiver<u16>,
-    learning_flag: Arc<std::sync::atomic::AtomicBool>,
     learning: bool,
+    learn_dev: Option<evdev::Device>,
     learn_hint: String,
     status: String,
     rows: Vec<u16>,
@@ -37,7 +37,7 @@ fn load_cjk_fonts(ctx: &egui::Context) {
                 .families
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
-                .insert(0, "cjk".into()); // CJK 优先，避免中文回退缺字形
+                .insert(0, "cjk".into());
             fonts
                 .families
                 .entry(egui::FontFamily::Monospace)
@@ -78,22 +78,15 @@ fn configure_style(ctx: &egui::Context) {
 }
 
 impl MappingApp {
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        shared: Arc<Mutex<Mapping>>,
-        learn_rx: mpsc::Receiver<u16>,
-        learning_flag: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         load_cjk_fonts(&cc.egui_ctx);
         configure_style(&cc.egui_ctx);
-        let local = shared.lock().unwrap().clone();
+        let local = mapping::load();
         let rows = collect_rows(&local);
         Self {
             local,
-            shared,
-            learn_rx,
-            learning_flag,
             learning: false,
+            learn_dev: None,
             learn_hint: String::new(),
             status: String::new(),
             rows,
@@ -153,19 +146,70 @@ fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(btn)
 }
 
+/// 区块卡片容器。
+fn card(ui: &mut egui::Ui, title: &str, subtitle: &str, add_body: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::default()
+        .fill(egui::Color32::from_rgb(250, 250, 249))
+        .rounding(egui::Rounding::same(10.0))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(222, 221, 218)))
+        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+        .outer_margin(egui::Margin::symmetric(0.0, 6.0))
+        .show(ui, |ui| {
+            ui.strong(egui::RichText::new(title).size(16.0));
+            if !subtitle.is_empty() {
+                ui.small(subtitle);
+            }
+            ui.add_space(4.0);
+            add_body(ui);
+        });
+}
+
 impl eframe::App for MappingApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 学习模式：收键码
+        // 学习模式：轮询 evdev（只读，不 grab）
         if self.learning {
-            while let Ok(code) = self.learn_rx.try_recv() {
+            let mut captured: Vec<u16> = Vec::new();
+            let mut dev_error: Option<String> = None;
+            if let Some(dev) = self.learn_dev.as_mut() {
+                loop {
+                    match dev.fetch_events() {
+                        Ok(events) => {
+                            let mut empty = true;
+                            for ev in events {
+                                empty = false;
+                                if ev.event_type() == evdev::EventType::KEY
+                                    && ev.value() == 1
+                                    && ev.code() != 63
+                                {
+                                    captured.push(ev.code());
+                                }
+                            }
+                            if empty {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            dev_error = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(err) = dev_error {
+                self.learn_hint = format!("✗ 读取遥控器失败: {err}");
+                self.learning = false;
+                self.learn_dev = None;
+            }
+            for code in captured {
                 let key = code.to_string();
                 if !self.local.keys.contains_key(&key) {
                     self.local.keys.insert(key, Default::default());
                     self.rows = collect_rows(&self.local);
                 }
-                self.learn_hint = format!("✓ 已捕获键码 {code}，可继续配置或再点「键值学习」停止");
+                self.learn_hint = format!("✓ 已捕获键码 {code}，可继续配置；再次点击「键值学习」停止");
                 self.learning = false;
-                self.learning_flag.store(false, Ordering::Relaxed);
+                self.learn_dev = None;
             }
         }
 
@@ -174,12 +218,10 @@ impl eframe::App for MappingApp {
             ui.horizontal(|ui| {
                 ui.heading("小米遥控器键位映射");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if accent_button(ui, "保存并应用").clicked() {
+                    if accent_button(ui, "保存").clicked() {
                         match mapping::save(&self.local) {
                             Ok(()) => {
-                                *self.shared.lock().unwrap() = self.local.clone();
-                                self.status =
-                                    format!("✓ 已保存并生效：{}", mapping::config_path().display());
+                                self.status = "✓ 已保存。新设置从下一次按键开始生效。".to_string();
                             }
                             Err(e) => self.status = format!("✗ 保存失败: {e}"),
                         }
@@ -191,13 +233,22 @@ impl eframe::App for MappingApp {
                     })
                     .min_size(egui::vec2(0.0, 32.0));
                     if ui.add(learn_btn).clicked() {
-                        self.learning = !self.learning;
-                        self.learning_flag.store(self.learning, Ordering::Relaxed);
-                        self.learn_hint = if self.learning {
-                            "请按遥控器上的任意键…".to_string()
+                        if self.learning {
+                            self.learning = false;
+                            self.learn_dev = None;
+                            self.learn_hint.clear();
                         } else {
-                            String::new()
-                        };
+                            match crate::keys::find_remote_path()
+                                .and_then(|p| evdev::Device::open(p).map_err(|e| e.into()))
+                            {
+                                Ok(dev) => {
+                                    self.learn_dev = Some(dev);
+                                    self.learning = true;
+                                    self.learn_hint = "请按遥控器上的任意键…".to_string();
+                                }
+                                Err(e) => self.learn_hint = format!("✗ {e}"),
+                            }
+                        }
                     }
                 });
             });
@@ -213,96 +264,121 @@ impl eframe::App for MappingApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.small("配置了手势的按键由本程序接管；三个手势都为「无」的按键原样透传给系统。语音键固定为按住说话。");
-            ui.add_space(4.0);
-
-            let configured = self.local.keys.values().filter(|k| !k.is_empty()).count();
-            if configured == 0 {
-                ui.add_space(2.0);
-                ui.colored_label(
-                    egui::Color32::from_rgb(140, 130, 110),
-                    "💡 还没有配置任何动作：点右上角「键值学习」后按遥控器按键开始，或直接在下表选择动作类型。",
-                );
-                ui.add_space(2.0);
-            }
-
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                egui::Grid::new("mapping_grid")
-                    .striped(true)
-                    .num_columns(4)
-                    .spacing([18.0, 10.0])
-                    .min_col_width(200.0)
-                    .show(ui, |ui| {
-                        // 表头
-                        ui.strong("按键");
-                        ui.strong("单击");
-                        ui.strong("双击");
-                        ui.strong("长按");
-                        ui.end_row();
+                // —— 识别时间 ——
+                card(ui, "识别时间", "全部普通按键共用以下识别时间。", |ui| {
+                    let mut double_ms = self.local.timings.double_ms as f32;
+                    let mut long_ms = self.local.timings.long_ms as f32;
+                    ui.add(
+                        egui::Slider::new(&mut double_ms, 100.0..=500.0)
+                            .text("双击等待时间")
+                            .suffix(" ms"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut long_ms, 300.0..=1500.0)
+                            .text("长按判定时间")
+                            .suffix(" ms"),
+                    );
+                    ui.small("设置了双击的按键，单击会稍等片刻以区分双击。");
+                    self.local.timings.double_ms = double_ms.round() as u32;
+                    self.local.timings.long_ms = long_ms.round() as u32;
+                });
 
-                        let codes: Vec<u16> = self.rows.iter().copied().collect();
-                        for (i, code) in codes.iter().enumerate() {
-                            let is_voice = *code == 63;
-                            let key_str = code.to_string();
-                            let label = mapping::key_label(*code, &self.local);
-                            if is_voice {
-                                ui.label(egui::RichText::new(label).strong());
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(53, 132, 228),
-                                    "固定功能：按住说话（PTT），不可映射",
-                                );
-                                ui.label("");
-                                ui.label("");
-                                ui.end_row();
-                                continue;
-                            }
-                            let has_cfg = self
-                                .local
-                                .keys
-                                .get(&key_str)
-                                .map(|k| !k.is_empty())
-                                .unwrap_or(false);
-                            let name_text = if has_cfg {
-                                egui::RichText::new(label).strong()
-                            } else {
-                                egui::RichText::new(label)
-                            };
-                            ui.add_sized([180.0, 20.0], egui::Label::new(name_text).truncate());
-                            let kc = self.local.keys.entry(key_str).or_default();
-                            let base = format!("k{i}_");
-                            action_editor(ui, &mut kc.click, &format!("{base}c"));
-                            action_editor(ui, &mut kc.double_click, &format!("{base}d"));
-                            action_editor(ui, &mut kc.long_press, &format!("{base}l"));
-                            ui.end_row();
+                // —— 键位映射 ——
+                card(
+                    ui,
+                    "键位映射",
+                    "配置了手势的按键由本程序接管；三个手势都为「无」的按键原样透传给系统。语音键固定为按住说话。",
+                    |ui| {
+                        let configured =
+                            self.local.keys.values().filter(|k| !k.is_empty()).count();
+                        if configured == 0 {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(140, 130, 110),
+                                "💡 还没有配置任何动作：点右上角「键值学习」后按遥控器按键开始。",
+                            );
+                            ui.add_space(2.0);
                         }
-                    });
+                        egui::Grid::new("mapping_grid")
+                            .striped(true)
+                            .num_columns(4)
+                            .spacing([18.0, 10.0])
+                            .min_col_width(200.0)
+                            .show(ui, |ui| {
+                                ui.strong("按键");
+                                ui.strong("单击");
+                                ui.strong("双击");
+                                ui.strong("长按");
+                                ui.end_row();
+
+                                let codes: Vec<u16> = self.rows.iter().copied().collect();
+                                for (i, code) in codes.iter().enumerate() {
+                                    let is_voice = *code == 63;
+                                    let key_str = code.to_string();
+                                    let label = mapping::key_label(*code, &self.local);
+                                    if is_voice {
+                                        ui.label(egui::RichText::new(label).strong());
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(53, 132, 228),
+                                            "固定功能：按住说话（PTT），不可映射",
+                                        );
+                                        ui.label("");
+                                        ui.label("");
+                                        ui.end_row();
+                                        continue;
+                                    }
+                                    let has_cfg = self
+                                        .local
+                                        .keys
+                                        .get(&key_str)
+                                        .map(|k| !k.is_empty())
+                                        .unwrap_or(false);
+                                    let name_text = if has_cfg {
+                                        egui::RichText::new(label).strong()
+                                    } else {
+                                        egui::RichText::new(label)
+                                    };
+                                    ui.add_sized(
+                                        [180.0, 20.0],
+                                        egui::Label::new(name_text).truncate(),
+                                    );
+                                    let kc = self.local.keys.entry(key_str).or_default();
+                                    let base = format!("k{i}_");
+                                    action_editor(ui, &mut kc.click, &format!("{base}c"));
+                                    action_editor(ui, &mut kc.double_click, &format!("{base}d"));
+                                    action_editor(ui, &mut kc.long_press, &format!("{base}l"));
+                                    ui.end_row();
+                                }
+                            });
+                    },
+                );
+
+                ui.add_space(4.0);
+                ui.small(format!("配置文件：{}", mapping::config_path().display()));
             });
         });
 
         // 学习模式需要轮询，保持重绘
         if self.learning {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(30));
         }
     }
 }
 
-pub fn run_gui_blocking(
-    shared: Arc<Mutex<Mapping>>,
-    learn_rx: mpsc::Receiver<u16>,
-    learning_flag: Arc<std::sync::atomic::AtomicBool>,
-) -> Result<()> {
+/// GUI 入口：独立进程运行，不接触 BLE/音频/按键 grab。
+pub fn run_gui_blocking() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             // GNOME 标题栏字体回退不了 CJK（会显示方框），标题用英文
             .with_title("Xiaomi Remote - Key Mapping")
-            .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([780.0, 480.0]),
+            .with_inner_size([960.0, 680.0])
+            .with_min_inner_size([780.0, 520.0]),
         ..Default::default()
     };
     eframe::run_native(
         "Xiaomi Remote - Key Mapping",
         options,
-        Box::new(move |cc| Ok(Box::new(MappingApp::new(cc, shared, learn_rx, learning_flag)))),
+        Box::new(|cc| Ok(Box::new(MappingApp::new(cc)))),
     )
     .map_err(|e| anyhow::anyhow!("GUI 退出: {e}"))
 }

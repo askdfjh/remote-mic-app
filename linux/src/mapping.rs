@@ -48,11 +48,36 @@ impl KeyConfig {
     }
 }
 
+/// 手势识别时间（全部按键共用，对齐原版「识别时间」设置）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Timings {
+    #[serde(default = "default_double_ms")]
+    pub double_ms: u32,
+    #[serde(default = "default_long_ms")]
+    pub long_ms: u32,
+}
+
+fn default_double_ms() -> u32 {
+    280
+}
+fn default_long_ms() -> u32 {
+    600
+}
+
+impl Default for Timings {
+    fn default() -> Self {
+        Self { double_ms: default_double_ms(), long_ms: default_long_ms() }
+    }
+}
+
 /// 整份映射：键码 → 手势配置。
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Mapping {
     #[serde(default, rename = "keys")]
     pub keys: BTreeMap<String, KeyConfig>,
+    /// 手势识别时间（毫秒）
+    #[serde(default)]
+    pub timings: Timings,
 }
 
 impl Mapping {

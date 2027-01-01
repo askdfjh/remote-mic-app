@@ -4,13 +4,15 @@
 //! - 未配置手势的键 → 通过 uinput 虚拟键盘原样透传（含连发）
 //! - 配置了手势的键 → 单击/双击/长按检测，执行「启动命令」或「模拟组合键」
 //! - grab 遥控器设备避免「透传键 + 内核原始键」双重输入
+//! - 映射配置文件被 GUI 修改后自动热重载（mtime 轮询）
 
-use crate::mapping::{self, Mapping};
+use crate::mapping::{self, Mapping, Timings};
 use anyhow::{Context, Result};
 use evdev::{AttributeSet, Device, EventType, InputEvent, Key};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc as tokio_mpsc;
 
 #[derive(Debug, Clone, Copy)]
@@ -20,8 +22,6 @@ pub enum PttEvent {
 }
 
 const KEY_F5: u16 = 63; // 语音键 HID 键值
-const DOUBLE_MS: u128 = 280; // 双击判定窗口
-const LONG_MS: u128 = 600; // 长按判定阈值
 
 /// 虚拟键盘要声明的按键集合：足够宽，覆盖透传与组合键注入。
 fn virtual_keys() -> AttributeSet<Key> {
@@ -31,7 +31,7 @@ fn virtual_keys() -> AttributeSet<Key> {
     for c in [29, 42, 56, 125, 28, 57, 15, 1, 14, 102, 107, 104, 109, 99] {
         add(c);
     }
-    // 字母 / 数字
+    // 数字 / 字母
     for c in 2..=11 {
         add(c); // KEY_1..KEY_0
     }
@@ -91,23 +91,24 @@ impl VirtualKbd {
     }
 }
 
-enum Action {
-    Ptt(PttEvent),
-    /// 键值学习模式：上报所有非 PTT 按键的原始键码
-    Learn(u16),
-}
-
-fn find_remote_device() -> Result<(PathBuf, Device)> {
+/// 按名称找遥控器 evdev 节点路径（不 grab，供 GUI 键值学习复用）。
+pub fn find_remote_path() -> Result<PathBuf> {
     let names = ["小米蓝牙语音遥控器", "MI RC", "Xiaomi Bluetooth Remote", "MI Remote"];
-    for (path, mut dev) in evdev::enumerate() {
+    for (path, dev) in evdev::enumerate() {
         if let Some(name) = dev.name() {
             if names.iter().any(|n| name.to_lowercase().contains(&n.to_lowercase())) {
-                dev.grab().context("grab 遥控器设备失败")?;
-                return Ok((path, dev));
+                return Ok(path);
             }
         }
     }
     anyhow::bail!("未找到遥控器的 evdev 设备（请在蓝牙设置中完成配对，且当前用户有 input 组权限）")
+}
+
+fn find_remote_device() -> Result<(PathBuf, Device)> {
+    let path = find_remote_path()?;
+    let mut dev = Device::open(&path).context("打开 evdev 设备失败")?;
+    dev.grab().context("grab 遥控器设备失败")?;
+    Ok((path, dev))
 }
 
 #[derive(Default)]
@@ -115,7 +116,7 @@ struct GestureState {
     pressed_at: Option<Instant>,
     long_fired: bool,
     /// 等待判定的单击（到达时间就发射，若期间再按一次则升级为双击）
-    pending_click: Option<(u16, Instant)>,
+    pending_click: Option<(Instant,)>,
 }
 
 fn exec_command(cmd: &str) {
@@ -123,17 +124,37 @@ fn exec_command(cmd: &str) {
     let _ = std::process::Command::new("sh").arg("-c").arg(cmd).spawn();
 }
 
-/// 手势引擎核心：处理一个 (code, value) 事件 + 定时器心跳。
+/// 手势引擎核心：处理一个 (code, value) 事件 + 定时器心跳 + 配置热重载。
 struct Dispatcher {
-    mapping: Arc<Mutex<Mapping>>,
+    mapping: Arc<std::sync::Mutex<Mapping>>,
+    last_mtime: Option<SystemTime>,
+    timings: Timings,
     vkbd: VirtualKbd,
     ptt_tx: tokio_mpsc::Sender<PttEvent>,
-    learn_tx: Option<mpsc::Sender<u16>>,
-    learning: Arc<std::sync::atomic::AtomicBool>,
     gestures: std::collections::HashMap<u16, GestureState>,
 }
 
 impl Dispatcher {
+    /// 配置文件变化 → 重载映射与识别时间。
+    fn maybe_reload(&mut self) {
+        let mtime = mapping::config_path()
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok();
+        if mtime != self.last_mtime {
+            self.last_mtime = mtime;
+            let fresh = mapping::load();
+            self.timings = fresh.timings.clone();
+            log::info!(
+                "映射配置已重载（{} 个按键，双击 {}ms / 长按 {}ms）",
+                fresh.keys.len(),
+                self.timings.double_ms,
+                self.timings.long_ms
+            );
+            *self.mapping.lock().unwrap() = fresh;
+        }
+    }
+
     fn cfg_for(&self, code: u16) -> Option<crate::mapping::KeyConfig> {
         self.mapping.lock().unwrap().get(code).cloned()
     }
@@ -164,21 +185,13 @@ impl Dispatcher {
             return Ok(true);
         }
 
-        if self.learning.load(std::sync::atomic::Ordering::Relaxed) {
-            if value == 1 {
-                if let Some(tx) = &self.learn_tx {
-                    let _ = tx.send(code);
-                }
-            }
-            return Ok(true); // 学习模式下抑制一切透传
-        }
-
         let cfg = match self.cfg_for(code) {
             Some(c) if !c.is_empty() => c,
             _ => return Ok(false), // 未配置 → 透传
         };
 
         // —— 手势模式 ——
+        let (double_ms, long_ms) = (self.timings.double_ms as u128, self.timings.long_ms as u128);
         let state = self.gestures.entry(code).or_default();
         match value {
             1 => {
@@ -191,22 +204,20 @@ impl Dispatcher {
                     if state.long_fired {
                         return Ok(true); // 长按已触发，忽略松开
                     }
-                    if t0.elapsed().as_millis() >= LONG_MS {
+                    if t0.elapsed().as_millis() >= long_ms {
                         state.long_fired = true;
                         if !cfg.long_press.is_none() {
                             self.run_action(&cfg.long_press);
                         }
-                    } else {
-                        // 短按：先挂起，等双击窗口
-                        let already_pending = state.pending_click.is_some();
-                        state.pending_click = Some((code, Instant::now()));
-                        if already_pending {
-                            // 第二次快速单击 → 双击
-                            state.pending_click = None;
-                            if !cfg.double_click.is_none() {
-                                self.run_action(&cfg.double_click);
-                            }
+                    } else if state.pending_click.is_some() {
+                        // 双击窗口内第二次松开 → 双击
+                        state.pending_click = None;
+                        if !cfg.double_click.is_none() {
+                            self.run_action(&cfg.double_click);
                         }
+                    } else {
+                        // 短按：挂起，等双击窗口确认
+                        state.pending_click = Some((Instant::now(),));
                     }
                 }
             }
@@ -218,6 +229,9 @@ impl Dispatcher {
 
     /// 心跳：检查待发射单击与未触发的长按（先收集动作再执行，避免借用冲突）。
     fn tick(&mut self) {
+        self.maybe_reload();
+        let double_ms = self.timings.double_ms as u128;
+        let long_ms = self.timings.long_ms as u128;
         let mut to_run: Vec<crate::mapping::Action> = Vec::new();
         let codes: Vec<u16> = self.gestures.keys().copied().collect();
         for code in codes {
@@ -228,7 +242,7 @@ impl Dispatcher {
             let state = self.gestures.get_mut(&code).unwrap();
             // 长按：按住超过阈值且未触发
             if let Some(t0) = state.pressed_at {
-                if !state.long_fired && t0.elapsed().as_millis() >= LONG_MS {
+                if !state.long_fired && t0.elapsed().as_millis() >= long_ms {
                     state.long_fired = true;
                     if !cfg.long_press.is_none() {
                         to_run.push(cfg.long_press.clone());
@@ -236,8 +250,8 @@ impl Dispatcher {
                 }
             }
             // 待发射单击：双击窗口已过且未再按下
-            if let Some((_, t)) = state.pending_click {
-                if t.elapsed().as_millis() >= DOUBLE_MS {
+            if let Some((t,)) = state.pending_click {
+                if t.elapsed().as_millis() >= double_ms {
                     state.pending_click = None;
                     if !cfg.click.is_none() {
                         to_run.push(cfg.click.clone());
@@ -253,10 +267,8 @@ impl Dispatcher {
 
 /// 阻塞监听：设备读取线程 + 手势调度线程。
 pub fn listen(
-    mapping: Arc<Mutex<Mapping>>,
+    mapping: Arc<std::sync::Mutex<Mapping>>,
     ptt_tx: tokio_mpsc::Sender<PttEvent>,
-    learn_tx: Option<mpsc::Sender<u16>>,
-    learning: Arc<std::sync::atomic::AtomicBool>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let (raw_tx, raw_rx) = mpsc::channel::<(u16, i32)>();
@@ -268,10 +280,10 @@ pub fn listen(
     let disp_handle = std::thread::spawn(move || -> Result<()> {
         let mut dispatcher = Dispatcher {
             mapping,
+            last_mtime: None,
+            timings: mapping::load().timings,
             vkbd: VirtualKbd::new()?,
             ptt_tx,
-            learn_tx,
-            learning,
             gestures: Default::default(),
         };
         loop {
@@ -335,24 +347,19 @@ pub fn listen(
     read_result
 }
 
-/// 便捷包装：给 main 用。返回 PTT 接收端、学习事件接收端、学习开关。
+/// 便捷包装：给守护进程用。返回 PTT 接收端与停机信号发送端。
 pub fn spawn_key_listener(
-    mapping: Arc<Mutex<Mapping>>,
+    mapping: Arc<std::sync::Mutex<Mapping>>,
 ) -> Result<(
     tokio_mpsc::Receiver<PttEvent>,
-    mpsc::Receiver<u16>,
-    Arc<std::sync::atomic::AtomicBool>,
     tokio::sync::watch::Sender<bool>,
 )> {
     let (ptt_tx, ptt_rx) = tokio_mpsc::channel::<PttEvent>(32);
-    let (learn_tx, learn_rx) = mpsc::channel::<u16>();
-    let learning = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (stx, srx) = tokio::sync::watch::channel(false);
-    let learning2 = learning.clone();
     std::thread::spawn(move || {
-        if let Err(e) = listen(mapping, ptt_tx, Some(learn_tx), learning2, srx) {
+        if let Err(e) = listen(mapping, ptt_tx, srx) {
             log::error!("按键监听退出: {e}");
         }
     });
-    Ok((ptt_rx, learn_rx, learning, stx))
+    Ok((ptt_rx, stx))
 }
